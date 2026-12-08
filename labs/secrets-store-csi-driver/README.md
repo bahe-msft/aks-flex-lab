@@ -14,7 +14,36 @@ This lab tests the coexistence configuration discussed at https://github.com/Azu
 - Use an authenticated Azure CLI session and verify the target subscription before creating resources. Run the commands below from `labs/secrets-store-csi-driver` in Bash with `kubectl`, `jq`, `envsubst`, and `openssl`. Use a kubectl version compatible with the target AKS version.
 - The Flex provider needs cluster DNS, access to the AKS API server token proxy, and HTTPS access to Key Vault. This lab uses a public API endpoint without API server VNet integration, as required by identity binding.
 
-## 1. Create the test cluster and Flex topology
+## What changes from the upstream Flex lab?
+
+| Layer | Change for Key Vault CSI coexistence |
+| --- | --- |
+| AKS cluster | Enable OIDC and workload identity, omit API server VNet integration, and **leave the Key Vault add-on off at cluster creation**. |
+| Add-on installation | **Wait for the workload's AKS identity binding to succeed before enabling the add-on.** Check that its `CSIDriver` requests `api://AKSIdentityBinding`; do not patch it. |
+| Flex nodes | Keep the upstream VNet-peered Unbounded-Net topology and do not add `kubernetes.azure.com/cluster`. Install only the Flex-scoped driver/provider DaemonSets, their service accounts, and distinct driver RBAC. Reuse the add-on's `CSIDriver` and CRDs. |
+| Workload | Grant its service account `use-managed-identity` for the bound identity, grant that identity Key Vault secret read access, and set `useAzureTokenProxy: "true"`. |
+
+## Automated setup
+
+`main.bicep` creates the no-CNI AKS cluster, its subnet and identities, and the lab vault and RBAC. `deploy.sh` creates a fresh lab resource group, deploys the template, enforces binding-before-add-on ordering, and stops at the audience gate before provisioning the Flex VM if that audience is absent. It then sets up the peered Flex VM and Unbounded-Net, installs `flex-node.yaml`, and runs both mount probes. `bootstrap-flex.sh` runs on the VM through Azure Run Command; no inbound SSH rule is created.
+
+Use a signed-in Entra user with the permissions above, a working Azure CLI Bicep installation (`az bicep version`), `kubelogin`, `curl`, `tar`, `sha256sum`, `ssh-keygen`, and GNU `timeout` in addition to the lab tools. Complete the [upstream Flex preview prerequisites](https://github.com/Azure/AKSFlexNode/blob/main/docs/usage/getting-started.md#prerequisites) before running the script; it does not register subscription-wide features. Use a fresh suffix: it is used in the resource group, cluster, VM and globally unique vault name. `LOCATION`, `AKS_VERSION`, and `VM_SIZE` default to `eastus2`, `1.37.1`, and `Standard_D4s_v6`.
+
+```bash
+export SUBSCRIPTION_ID="<active-subscription-id>"
+export LAB_SUFFIX="<unique-6-to-12-lowercase-alphanumeric-suffix>"
+export OPERATOR_OBJECT_ID="<signed-in-user-object-id>"
+export OPERATOR_CIDR="<your-public-ipv4>/32"
+bash deploy.sh
+```
+
+The script prints the generated names and the directory containing a dedicated kubeconfig. On success it reports `mounted=true` and a nonempty-file check on both nodes. It leaves resources running on success or failure so you can inspect them. Do not rerun against the same resource groups; use [Clean up](#clean-up) when finished.
+
+The Bicep deployment and scripted mount checks were verified on a fresh AKS `1.37.1` cluster. The validation run resumed at the foundation step after ARM briefly could not read the newly created control-plane identity; the script now retries that specific deployment failure once.
+
+## Manual setup
+
+### 1. Create the test cluster and Flex topology
 
 Follow the upstream lab's resource group and network setup. Set `AKS_VERSION=1.37.1` after its variable block, if offered in your region. In **Create A Public No-CNI AKS Cluster**, add these arguments to `az aks create`:
 
@@ -40,7 +69,7 @@ kubectl config current-context
 kubectl get nodes -L kubernetes.azure.com/nodepool-type,kubernetes.azure.com/cluster
 ```
 
-## 2. Create an identity binding, then enable the managed add-on
+### 2. Create an identity binding, then enable the managed add-on
 
 ```bash
 MI_NAME=kv-mount-id
@@ -85,7 +114,7 @@ done
 
 **Stop if the shared driver does not request `api://AKSIdentityBinding`.** In the passing run, AKS created the object with both `api://AKSIdentityBinding` and `api://AzureADTokenExchange`. In an earlier run with the add-on enabled at cluster creation and no existing binding, it requested only `api://AzureADTokenExchange`. The binding-first, add-on-second sequence passed; we did not isolate which condition caused the difference or test adding a binding to an already-enabled add-on. Do not patch or adopt the shared object.
 
-## 3. Join Flex and install the node plugins
+### 3. Join Flex and install the node plugins
 
 Complete the upstream lab's Flex pool, Ubuntu VM, and bootstrap steps. Set `FLEX_NODE_NAME` to the registered Kubernetes node name and verify that the Linux Flex node is Ready. Do not add `kubernetes.azure.com/cluster` to Flex: it would make other AKS-managed DaemonSets eligible there.
 
@@ -111,7 +140,7 @@ Require both self-managed pods on Flex and both managed pods on the system node.
 
 Unlike a stock driver Helm installation, this manifest does not render the shared `CSIDriver`, CRDs, or CRD hooks. `helm --skip-crds` alone does not avoid the `CSIDriver` ownership conflict.
 
-## 4. Mount a dummy secret on both nodes
+### 4. Mount a dummy secret on both nodes
 
 Set `VAULT_NAME` to a globally unique name for this lab and `OPERATOR_OBJECT_ID` to the Entra object ID of your signed-in user. The user gets permission to write the dummy secret; the dedicated bound identity only gets permission to read secrets from this vault.
 
@@ -159,9 +188,15 @@ jq -S '{uid:.metadata.uid,spec}' "$LAB_DIR/csidriver-before.json" | \
 
 Expect `mounted=true` and a successful nonempty-file check on both nodes, with the shared driver UID and spec unchanged. The workload service account has `use-managed-identity` permission on the UAMI client ID in `cid.wi.aks.azure.com`. The `SecretProviderClass` uses `useAzureTokenProxy: "true"`; neither pod uses a workload identity label or projected token. Do not read the mounted file into your terminal.
 
+## Troubleshooting
+
+If the script stops at the shared audience gate, inspect `csidriver-before.json` in its printed local lab directory. If a mount stalls, check pod state and warning events in `ib-probe`, then check the driver and provider pods for that node. The automated checks report only the mount status and error categories; do not print mounted file contents or enable verbose token logging.
+
 ## Clean up
 
-Delete the probe pods while the node plugins still run, then delete the test resource groups using the upstream lab's cleanup. Capture the AKS node resource group name before deleting the cluster:
+For the scripted setup, use the printed names: set both `AKS_RG` and `VM_RG` to `rg-aksflex-kv-$LAB_SUFFIX`, set `CLUSTER_NAME` and `VAULT_NAME` from the script output, and use `AKS_REGION=${LOCATION:-eastus2}`. Set `LAB_DIR` to the printed local directory and, if credentials were fetched, export `KUBECONFIG="$LAB_DIR/kubeconfig"`. For the manual setup, keep the values from the upstream lab. Verify the active subscription and that the groups belong to your run before deleting them. If setup failed before creating the cluster or probes, omit the corresponding cluster or Kubernetes queries and use the node resource group name printed by the script.
+
+Delete the probe pods while the node plugins still run, then delete the test resource groups. Capture the AKS node resource group name before deleting the cluster:
 
 ```bash
 NODE_RG=$(az aks show -g "$AKS_RG" -n "$CLUSTER_NAME" --query nodeResourceGroup -o tsv)

@@ -1,0 +1,44 @@
+apiVersion: unbounded-cloud.io/v1alpha3
+kind: Site
+metadata:
+  name: cluster
+  labels:
+    unbounded-cloud.io/site: cluster
+spec:
+  components:
+    machina:
+      enabled: true
+    metalman:
+      enabled: false
+    tokenRefresher:
+      enabled: false
+  nodeCidrs: [10.91.0.0/16]
+  podCidrAssignments:
+  - cidrBlocks: [10.93.0.0/16]
+---
+apiVersion: unbounded-cloud.io/v1alpha3
+kind: Site
+metadata:
+  name: flex-site
+  labels:
+    unbounded-cloud.io/site: flex-site
+spec:
+  components:
+    machina:
+      enabled: true
+    metalman:
+      enabled: false
+    tokenRefresher:
+      enabled: true
+  nodeCidrs: [10.92.0.0/16]
+  podCidrAssignments:
+  - cidrBlocks: [10.95.0.0/16]
+---
+apiVersion: net.unbounded-cloud.io/v1alpha1
+kind: SitePeering
+metadata:
+  name: cluster-flex-private-l3
+spec:
+  sites: [cluster, flex-site]
+  meshNodes: true
+  tunnelProtocol: Auto
