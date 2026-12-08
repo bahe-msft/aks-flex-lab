@@ -118,7 +118,15 @@ done
 
 Complete the upstream lab's Flex pool, Ubuntu VM, and bootstrap steps. Set `FLEX_NODE_NAME` to the registered Kubernetes node name and verify that the Linux Flex node is Ready. Do not add `kubernetes.azure.com/cluster` to Flex: it would make other AKS-managed DaemonSets eligible there.
 
-The pinned `flex-node.yaml` contains two DaemonSets, two service accounts, and distinctly named driver RBAC. Both DaemonSets select Linux `FlexNodes`; they share `/var/run/secrets-store-csi-providers`. The driver uses bidirectional mount propagation, and the Azure provider uses host networking with `ClusterFirstWithHostNet`. Only the node-plugin namespace requires privileged Pod Security admission.
+[`flex-node.yaml`](flex-node.yaml) contains two DaemonSets, two service accounts, and distinctly named driver RBAC. These fields explain how the Flex components coexist with the add-on:
+
+| Manifest field | What it does |
+| --- | --- |
+| Both DaemonSets: `nodeSelector` with `kubernetes.io/os: linux` and `kubernetes.azure.com/nodepool-type: FlexNodes` | Kubernetes places one of each plugin on every matching Flex node, including new joins. Neither selector pins a pool name or hostname; the affinity excludes virtual kubelets. |
+| Driver: `--provider-volume`; provider: `provider-vol.hostPath` | Both point to `/var/run/secrets-store-csi-providers` on the same worker so the driver can call `azure.sock`. |
+| Driver: privileged container and `mountPropagation: Bidirectional` at `/var/lib/kubelet/pods` | Makes the CSI mount visible to the Flex kubelet. Only the node-plugin namespace needs privileged Pod Security admission. |
+| Provider: `hostNetwork: true` and `dnsPolicy: ClusterFirstWithHostNet` | Keeps cluster DNS resolution available to the host-networked provider for the AKS token proxy. |
+| Driver: `ClusterRole` and `ClusterRoleBinding` named `flex-keyvault-driver` | Gives the Flex driver its API permissions without taking over the add-on's RBAC. |
 
 ```bash
 kubectl create namespace flex-keyvault-poc
@@ -186,7 +194,7 @@ jq -S '{uid:.metadata.uid,spec}' "$LAB_DIR/csidriver-before.json" | \
   diff -u - "$LAB_DIR/csidriver-after.json"
 ```
 
-Expect `mounted=true` and a successful nonempty-file check on both nodes, with the shared driver UID and spec unchanged. The workload service account has `use-managed-identity` permission on the UAMI client ID in `cid.wi.aks.azure.com`. The `SecretProviderClass` uses `useAzureTokenProxy: "true"`; neither pod uses a workload identity label or projected token. Do not read the mounted file into your terminal.
+Expect `mounted=true` and a successful nonempty-file check on both nodes, with the shared driver UID and spec unchanged. In [`mount-probes.yaml.in`](mount-probes.yaml.in), `use-managed-identity` in `cid.wi.aks.azure.com` authorizes the workload service account for the UAMI client ID. `useAzureTokenProxy: "true"` makes the provider use the binding token from kubelet; that token's audience comes from the shared `CSIDriver` checked in step 2. Neither pod uses a workload identity label or projected token. The probe hostnames select nodes for this test only; the DaemonSets are not pinned to them. Do not read the mounted file into your terminal.
 
 ## Inspect the deployed cluster
 

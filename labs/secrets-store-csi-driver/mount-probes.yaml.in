@@ -14,6 +14,7 @@ kind: ClusterRole
 metadata:
   name: ib-probe-use-mi
 rules:
+# Authorize the workload service account for the bound identity by client ID.
 - apiGroups: [cid.wi.aks.azure.com]
   resources: ["${MI_CLIENT_ID}"]
   verbs: [use-managed-identity]
@@ -39,6 +40,7 @@ metadata:
 spec:
   provider: azure
   parameters:
+    # Use AKS identity binding with the audience requested by the shared CSIDriver.
     useAzureTokenProxy: "true"
     clientID: "${MI_CLIENT_ID}"
     keyvaultName: "${VAULT_NAME}"
@@ -86,8 +88,10 @@ metadata:
   namespace: ib-probe
 spec:
   serviceAccountName: mount-probe
+  # Kubelet supplies the CSI token; the workload does not need its own token mount.
   automountServiceAccountToken: false
   restartPolicy: Never
+  # Pin this probe, not the DaemonSets, to the specific Flex node under test.
   nodeSelector:
     kubernetes.io/os: linux
     kubernetes.azure.com/nodepool-type: FlexNodes

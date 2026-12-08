@@ -1,5 +1,5 @@
 # Adapted from the Secrets Store CSI Driver v1.6.2 and Azure provider v1.8.2 Helm charts.
-# Changes: Flex-only placement, separate service accounts and RBAC, and no shared CSI resources.
+# The AKS add-on owns the shared CSIDriver and CRDs. This file installs only Flex node components.
 # See LICENSE-APACHE-2.0 and LICENSE-PROVIDER-MIT.
 apiVersion: v1
 kind: ServiceAccount
@@ -76,6 +76,7 @@ spec:
         args:
         - --endpoint=$(CSI_ENDPOINT)
         - --nodeid=$(KUBE_NODE_NAME)
+        # The driver finds the Azure provider socket in this shared host directory.
         - --provider-volume=/var/run/secrets-store-csi-providers
         - --additional-provider-volume-paths=/etc/kubernetes/secrets-store-csi-providers
         - --metrics-addr=:8095
@@ -112,6 +113,7 @@ spec:
           mountPath: /csi
         - name: mountpoint-dir
           mountPath: /var/lib/kubelet/pods
+          # Make the driver's mounts visible to kubelet on the Flex worker.
           mountPropagation: Bidirectional
         - name: providers-dir
           mountPath: /var/run/secrets-store-csi-providers
@@ -163,6 +165,7 @@ spec:
         hostPath:
           path: /etc/kubernetes/secrets-store-csi-providers
           type: DirectoryOrCreate
+      # The DaemonSet follows all matching Linux Flex nodes, including new joins.
       nodeSelector:
         kubernetes.io/os: linux
         kubernetes.azure.com/nodepool-type: FlexNodes
@@ -208,6 +211,7 @@ spec:
     spec:
       serviceAccountName: flex-keyvault-provider
       hostNetwork: true
+      # Keep cluster DNS so the provider can resolve the AKS API server token proxy.
       dnsPolicy: ClusterFirstWithHostNet
       containers:
       - name: provider-azure-installer
@@ -260,13 +264,16 @@ spec:
       volumes:
       - name: provider-vol
         hostPath:
+          # /provider/azure.sock is visible to the driver on this node.
           path: /var/run/secrets-store-csi-providers
+      # Match the driver DaemonSet's placement; no pool name or hostname required.
       nodeSelector:
         kubernetes.io/os: linux
         kubernetes.azure.com/nodepool-type: FlexNodes
       tolerations:
       - operator: Exists
 ---
+# Use distinct RBAC names so this driver does not take over the add-on's grants.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
