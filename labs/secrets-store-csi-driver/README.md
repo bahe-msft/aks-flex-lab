@@ -1,0 +1,178 @@
+# Azure Key Vault Secrets Store CSI on AKS Flex Node
+
+> [!IMPORTANT]
+> **Status: Interim evaluation lab until the AKS-managed Key Vault add-on supports Flex nodes directly.** Keep the add-on on AKS-managed nodes and run the upstream driver and Azure provider on Linux Flex nodes only. This is not a managed Flex deployment or a release commitment.
+>
+> **Last validated:** 2026-12-08. AKS `1.37.1`, AKS Flex Node `v0.3.0`, Unbounded-Net `v0.21.0`, Ubuntu 24.04 amd64 host and worker rootfs `v20261031`. The managed driver `v1.5.7-6` and provider `v1.8.2-16` mounted a Key Vault secret on the system node; the self-managed driver `v1.6.2` and provider `v1.8.2` mounted the same secret on Flex. Both used AKS identity binding. Direct Entra egress was not tested.
+
+This lab tests the coexistence configuration discussed at https://github.com/Azure/AKSFlexNode/issues/249#issuecomment-7422679051. The add-on owns the shared `CSIDriver` and CRDs; the Flex manifests install only node components and their RBAC.
+
+## Prerequisites
+
+- Follow the **Public AKS Cluster With Unbounded-Net And Cross-Region VNet-Peered Flex Node** lab for the no-CNI cluster, Flex pool, VNet peering, Unbounded sites and Ubuntu worker bootstrap: https://github.com/Azure/AKSFlexNode/blob/main/docs/labs/aks-public-cluster-unbounded-net-vnet-peering.md. The live test used the same peered topology in one region, East US 2.
+- Use fresh, dedicated resource groups. You need the upstream lab permissions, permission to create an AKS identity binding and its federated credential, permission to create and grant Key Vault roles, and Kubernetes cluster-admin access. Identity-binding prerequisites: https://learn.microsoft.com/en-us/azure/aks/identity-bindings.
+- Use an authenticated Azure CLI session and verify the target subscription before creating resources. Run the commands below from `labs/secrets-store-csi-driver` in Bash with `kubectl`, `jq`, `envsubst`, and `openssl`. Use a kubectl version compatible with the target AKS version.
+- The Flex provider needs cluster DNS, access to the AKS API server token proxy, and HTTPS access to Key Vault. This lab uses a public API endpoint without API server VNet integration, as required by identity binding.
+
+## 1. Create the test cluster and Flex topology
+
+Follow the upstream lab's resource group and network setup. Set `AKS_VERSION=1.37.1` after its variable block, if offered in your region. In **Create A Public No-CNI AKS Cluster**, add these arguments to `az aks create`:
+
+```bash
+--enable-oidc-issuer --enable-workload-identity
+```
+
+Leave the managed Key Vault add-on **off** and do not enable API server VNet integration. Before fetching credentials, set a dedicated kubeconfig in this shell; keep it set throughout the upstream and CSI steps. If using Entra authentication instead of the upstream lab's admin kubeconfig, fetch user credentials and use your authorized Kubernetes admin identity.
+
+```bash
+LAB_DIR=$(mktemp -d)
+export KUBECONFIG="$LAB_DIR/kubeconfig"
+install -m 0600 /dev/null "$KUBECONFIG"
+```
+
+Follow the upstream **Install Unbounded-Net** and **Create Sites And Mesh Peering** sections so the system node becomes Ready. Defer the Flex pool, VM, and bootstrap steps until after the audience check in step 2.
+
+The commands below use the upstream variables `SUBSCRIPTION_ID`, `AKS_RG`, `AKS_REGION`, `CLUSTER_NAME`, `VM_RG`, and `FLEX_NODE_NAME`. Verify the subscription and context before proceeding:
+
+```bash
+az account show --query '{subscription:id,name:name}' -o table
+kubectl config current-context
+kubectl get nodes -L kubernetes.azure.com/nodepool-type,kubernetes.azure.com/cluster
+```
+
+## 2. Create an identity binding, then enable the managed add-on
+
+```bash
+MI_NAME=kv-mount-id
+BINDING_NAME=kv-mount-binding
+MI_ID=$(az identity create -g "$AKS_RG" -n "$MI_NAME" -l "$AKS_REGION" --query id -o tsv)
+az aks identity-binding create -g "$AKS_RG" --cluster-name "$CLUSTER_NAME" \
+  -n "$BINDING_NAME" --managed-identity-resource-id "$MI_ID"
+az aks identity-binding show -g "$AKS_RG" --cluster-name "$CLUSTER_NAME" \
+  -n "$BINDING_NAME" --query provisioningState -o tsv
+```
+
+If your Azure CLI build lacks a working `identity-binding` command, use the ARM API instead, as in the live test:
+
+```bash
+AKS_ID=$(az aks show -g "$AKS_RG" -n "$CLUSTER_NAME" --query id -o tsv)
+BINDING_URL="https://management.azure.com${AKS_ID}/identityBindings/${BINDING_NAME}?api-version=2026-09-01"
+az rest --method put --url "$BINDING_URL" \
+  --body "$(jq -cn --arg id "$MI_ID" '{properties:{managedIdentity:{resourceId:$id}}}')" \
+  --query properties.provisioningState -o tsv
+az rest --method get --url "$BINDING_URL" --query properties.provisioningState -o tsv
+```
+
+Proceed only when the binding reports `Succeeded`. If it is still `Creating`, rerun the corresponding `show` or `get` check.
+
+```bash
+az aks enable-addons -g "$AKS_RG" -n "$CLUSTER_NAME" \
+  --addons azure-keyvault-secrets-provider
+kubectl -n kube-system get pods -o wide
+kubectl -n kube-system rollout status ds/aks-secrets-store-csi-driver --timeout=60s
+kubectl -n kube-system rollout status ds/aks-secrets-store-provider-azure --timeout=60s
+
+kubectl get csidriver secrets-store.csi.k8s.io -o json > "$LAB_DIR/csidriver-before.json"
+jq -e '.spec | .podInfoOnMount == true and .attachRequired == false
+  and (.volumeLifecycleModes | index("Ephemeral") != null)
+  and any(.tokenRequests[]?; .audience == "api://AKSIdentityBinding")' \
+  "$LAB_DIR/csidriver-before.json"
+for crd in secretproviderclasses secretproviderclasspodstatuses; do
+  kubectl get crd "$crd.secrets-store.csi.x-k8s.io" -o json | \
+    jq -e 'any(.spec.versions[]; .name == "v1" and .served)'
+done
+```
+
+**Stop if the shared driver does not request `api://AKSIdentityBinding`.** In the passing run, AKS created the object with both `api://AKSIdentityBinding` and `api://AzureADTokenExchange`. In an earlier run with the add-on enabled at cluster creation and no existing binding, it requested only `api://AzureADTokenExchange`. The binding-first, add-on-second sequence passed; we did not isolate which condition caused the difference or test adding a binding to an already-enabled add-on. Do not patch or adopt the shared object.
+
+## 3. Join Flex and install the node plugins
+
+Complete the upstream lab's Flex pool, Ubuntu VM, and bootstrap steps. Set `FLEX_NODE_NAME` to the registered Kubernetes node name and verify that the Linux Flex node is Ready. Do not add `kubernetes.azure.com/cluster` to Flex: it would make other AKS-managed DaemonSets eligible there.
+
+The pinned `flex-node.yaml` contains two DaemonSets, two service accounts, and distinctly named driver RBAC. Both DaemonSets select Linux `FlexNodes`; they share `/var/run/secrets-store-csi-providers`. The driver uses bidirectional mount propagation, and the Azure provider uses host networking with `ClusterFirstWithHostNet`. Only the node-plugin namespace requires privileged Pod Security admission.
+
+```bash
+kubectl create namespace flex-keyvault-poc
+kubectl label namespace flex-keyvault-poc pod-security.kubernetes.io/enforce=privileged
+kubectl create -f flex-node.yaml
+kubectl -n flex-keyvault-poc get pods -o wide
+kubectl -n flex-keyvault-poc rollout status ds/flex-keyvault-driver --timeout=60s
+kubectl -n flex-keyvault-poc rollout status ds/flex-keyvault-provider --timeout=60s
+kubectl get csinode "$FLEX_NODE_NAME" -o json | \
+  jq -e 'any(.spec.drivers[]?; .name == "secrets-store.csi.k8s.io")'
+kubectl -n flex-keyvault-poc get pods -o wide
+kubectl -n kube-system get pods -o json | jq -r '.items[] |
+  select(any(.metadata.ownerReferences[]?; .kind == "DaemonSet" and
+    (.name == "aks-secrets-store-csi-driver" or .name == "aks-secrets-store-provider-azure"))) |
+  [.metadata.name, .spec.nodeName, .status.phase] | @tsv'
+```
+
+Require both self-managed pods on Flex and both managed pods on the system node. If a rollout stalls, inspect the namespace's pods, events, and responsible container logs (`--previous` if restarted) before retrying. Do not log tokens or secret contents.
+
+Unlike a stock driver Helm installation, this manifest does not render the shared `CSIDriver`, CRDs, or CRD hooks. `helm --skip-crds` alone does not avoid the `CSIDriver` ownership conflict.
+
+## 4. Mount a dummy secret on both nodes
+
+Set `VAULT_NAME` to a globally unique name for this lab and `OPERATOR_OBJECT_ID` to the Entra object ID of your signed-in user. The user gets permission to write the dummy secret; the dedicated bound identity only gets permission to read secrets from this vault.
+
+```bash
+export VAULT_NAME="<unique-lab-vault-name>"
+OPERATOR_OBJECT_ID="<signed-in-user-object-id>"
+VAULT_ID=$(az keyvault create -g "$AKS_RG" -n "$VAULT_NAME" -l "$AKS_REGION" \
+  --enable-rbac-authorization true --retention-days 7 --query id -o tsv)
+MI_PRINCIPAL_ID=$(az identity show --ids "$MI_ID" --query principalId -o tsv)
+az role assignment create --scope "$VAULT_ID" --assignee-object-id "$OPERATOR_OBJECT_ID" \
+  --assignee-principal-type User --role 'Key Vault Secrets Officer' -o none
+az role assignment create --scope "$VAULT_ID" --assignee-object-id "$MI_PRINCIPAL_ID" \
+  --assignee-principal-type ServicePrincipal --role 'Key Vault Secrets User' -o none
+az keyvault secret set --vault-name "$VAULT_NAME" --name csi-probe \
+  --value "$(openssl rand -hex 32)" -o none
+```
+
+If the write is forbidden immediately after the grants, check the role scope and allow Azure RBAC to propagate. Do not run the secret command with shell tracing.
+
+```bash
+export MI_CLIENT_ID=$(az identity show --ids "$MI_ID" --query clientId -o tsv)
+export TENANT_ID=$(az identity show --ids "$MI_ID" --query tenantId -o tsv)
+SYSTEM_HOSTNAME=$(kubectl get nodes -l kubernetes.azure.com/nodepool-type=VirtualMachineScaleSets \
+  -o json | jq -er '.items | if length == 1 then .[0].metadata.labels["kubernetes.io/hostname"]
+    else error("Expected exactly one system node") end')
+FLEX_HOSTNAME=$(kubectl get node "$FLEX_NODE_NAME" \
+  -o jsonpath='{.metadata.labels.kubernetes\.io/hostname}')
+export SYSTEM_HOSTNAME FLEX_HOSTNAME
+
+envsubst '${VAULT_NAME} ${MI_CLIENT_ID} ${TENANT_ID} ${SYSTEM_HOSTNAME} ${FLEX_HOSTNAME}' \
+  < mount-probes.yaml.in > "$LAB_DIR/mount-probes.yaml"
+kubectl create -f "$LAB_DIR/mount-probes.yaml"
+kubectl -n ib-probe wait --for=condition=Ready pod/mount-probe-system pod/mount-probe --timeout=60s
+kubectl -n ib-probe get pods -o wide
+for pod in mount-probe-system mount-probe; do
+  kubectl -n ib-probe get secretproviderclasspodstatus "$pod-ib-probe-mount-probe" \
+    -o json | jq -e '.status.mounted == true'
+  kubectl -n ib-probe exec "$pod" -- test -s /mnt/kv/probe
+done
+kubectl get csidriver secrets-store.csi.k8s.io -o json | jq -S '{uid:.metadata.uid,spec}' \
+  > "$LAB_DIR/csidriver-after.json"
+jq -S '{uid:.metadata.uid,spec}' "$LAB_DIR/csidriver-before.json" | \
+  diff -u - "$LAB_DIR/csidriver-after.json"
+```
+
+Expect `mounted=true` and a successful nonempty-file check on both nodes, with the shared driver UID and spec unchanged. The workload service account has `use-managed-identity` permission on the UAMI client ID in `cid.wi.aks.azure.com`. The `SecretProviderClass` uses `useAzureTokenProxy: "true"`; neither pod uses a workload identity label or projected token. Do not read the mounted file into your terminal.
+
+## Clean up
+
+Delete the probe pods while the node plugins still run, then delete the test resource groups using the upstream lab's cleanup. Capture the AKS node resource group name before deleting the cluster:
+
+```bash
+NODE_RG=$(az aks show -g "$AKS_RG" -n "$CLUSTER_NAME" --query nodeResourceGroup -o tsv)
+kubectl -n ib-probe delete pod mount-probe-system mount-probe --ignore-not-found --timeout=60s
+az group delete -n "$AKS_RG" --yes --no-wait
+if [[ "$VM_RG" != "$AKS_RG" ]]; then
+  az group delete -n "$VM_RG" --yes --no-wait
+fi
+az group exists -n "$AKS_RG"
+az group exists -n "$VM_RG"
+az group exists -n "$NODE_RG"
+```
+
+Wait for all group checks to return `false`. The lab vault is soft-deleted; after verifying the name and original resource ID in `az keyvault list-deleted`, purge **only the lab vault** with `az keyvault purge -n "$VAULT_NAME" -l "$AKS_REGION"` if permitted and purge protection is off. Remove the local `LAB_DIR` when done.

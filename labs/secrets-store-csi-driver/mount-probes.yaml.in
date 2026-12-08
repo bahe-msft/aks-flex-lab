@@ -1,0 +1,109 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ib-probe
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mount-probe
+  namespace: ib-probe
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ib-probe-use-mi
+rules:
+- apiGroups: [cid.wi.aks.azure.com]
+  resources: ["${MI_CLIENT_ID}"]
+  verbs: [use-managed-identity]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ib-probe-use-mi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ib-probe-use-mi
+subjects:
+- kind: ServiceAccount
+  name: mount-probe
+  namespace: ib-probe
+---
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: mount-probe
+  namespace: ib-probe
+spec:
+  provider: azure
+  parameters:
+    useAzureTokenProxy: "true"
+    clientID: "${MI_CLIENT_ID}"
+    keyvaultName: "${VAULT_NAME}"
+    tenantID: "${TENANT_ID}"
+    objects: |
+      array:
+        - |
+          objectName: csi-probe
+          objectType: secret
+          objectAlias: probe
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mount-probe-system
+  namespace: ib-probe
+spec:
+  serviceAccountName: mount-probe
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/os: linux
+    kubernetes.azure.com/nodepool-type: VirtualMachineScaleSets
+    kubernetes.io/hostname: "${SYSTEM_HOSTNAME}"
+  containers:
+  - name: check
+    image: mcr.microsoft.com/azurelinux/base/core:3.0
+    command: ["/bin/sh", "-ec", "test -s /mnt/kv/probe; exec sleep 1200"]
+    volumeMounts:
+    - name: kv
+      mountPath: /mnt/kv
+      readOnly: true
+  volumes:
+  - name: kv
+    csi:
+      driver: secrets-store.csi.k8s.io
+      readOnly: true
+      volumeAttributes:
+        secretProviderClass: mount-probe
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mount-probe
+  namespace: ib-probe
+spec:
+  serviceAccountName: mount-probe
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/os: linux
+    kubernetes.azure.com/nodepool-type: FlexNodes
+    kubernetes.io/hostname: "${FLEX_HOSTNAME}"
+  containers:
+  - name: check
+    image: mcr.microsoft.com/azurelinux/base/core:3.0
+    command: ["/bin/sh", "-ec", "test -s /mnt/kv/probe; exec sleep 1200"]
+    volumeMounts:
+    - name: kv
+      mountPath: /mnt/kv
+      readOnly: true
+  volumes:
+  - name: kv
+    csi:
+      driver: secrets-store.csi.k8s.io
+      readOnly: true
+      volumeAttributes:
+        secretProviderClass: mount-probe
