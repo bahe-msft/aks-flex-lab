@@ -235,6 +235,37 @@ for pod in mount-probe-system mount-probe; do
 done
 ```
 
+### Output from the live AKS 1.37.1 run
+
+The four CSI pods were `Running` on their intended nodes. These are the captured `kubectl get pods -o wide` rows with only the relevant columns shown:
+
+```text
+NAME                                     READY   STATUS    NODE
+aks-secrets-store-csi-driver-78psj        3/3     Running   aks-system-38590810-vmss000000
+aks-secrets-store-provider-azure-gwk2f    1/1     Running   aks-system-38590810-vmss000000
+flex-keyvault-driver-gqcxs                3/3     Running   flex-a7c94e
+flex-keyvault-provider-srzmw              1/1     Running   flex-a7c94e
+```
+
+The shared `CSIDriver` was still AKS-managed and requested both audiences:
+
+```json
+{
+  "managedBy": "aks",
+  "audiences": [
+    "api://AKSIdentityBinding",
+    "api://AzureADTokenExchange"
+  ]
+}
+```
+
+The deploy script reported both mounts without printing secret contents:
+
+```text
+mount-probe-system on aks-system-38590810-vmss000000: mounted=true; nonempty check passed
+mount-probe on flex-a7c94e: mounted=true; nonempty check passed
+```
+
 ## Troubleshooting
 
 If the script stops at the shared audience gate, inspect `csidriver-before.json` in its printed local lab directory. If a mount stalls, check pod state and warning events in `ib-probe`, then check the driver and provider pods for that node. The automated checks report only the mount status and error categories; do not print mounted file contents or enable verbose token logging.
