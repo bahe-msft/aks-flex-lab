@@ -90,16 +90,17 @@ log_categories() {
     awk 'match(tolower($0),/forbidden|unauthorized|not found|timeout|certificate|error|failed/) {print substr(tolower($0),RSTART,RLENGTH)}' | sort | uniq -c || true
 }
 
-printf 'Lab groups: %s %s\nCluster: %s\nVault: %s\nLocal lab files: %s\n' \
-  "$RG" "$NODE_RG" "$CLUSTER_NAME" "$VAULT_NAME" "$LAB_DIR"
 [[ $(timeout 20s az account show --query id -o tsv </dev/null) == "$SUBSCRIPTION_ID" ]] \
   || fail 'The active Azure subscription does not match SUBSCRIPTION_ID.'
 for group in "$RG" "$NODE_RG"; do
-  [[ $(azs group exists -n "$group") == false ]] || fail "Resource group already exists: $group"
+  exists=$(azs group exists -n "$group")
+  [[ $exists == false ]] || fail "Resource group already exists: $group. This run created no Azure resources."
 done
 azs bicep build --file main.bicep --stdout > "$LAB_DIR/main.json"
 ssh-keygen -q -t ed25519 -N '' -f "$LAB_DIR/lab-ssh"
 azs group create -n "$RG" -l "$LOCATION" --tags lab=aksflex-keyvault run="$LAB_SUFFIX" -o none
+printf 'Lab groups: %s %s\nCluster: %s\nVault: %s\nLocal lab files: %s\n' \
+  "$RG" "$NODE_RG" "$CLUSTER_NAME" "$VAULT_NAME" "$LAB_DIR"
 deploy_foundation() {
   azs deployment group create -g "$RG" -n foundation --template-file "$LAB_DIR/main.json" \
     --parameters clusterName="$CLUSTER_NAME" nodeResourceGroup="$NODE_RG" \
@@ -139,7 +140,8 @@ azs aks show -g "$RG" -n "$CLUSTER_NAME" -o json | jq -e '
   .oidcIssuerProfile.enabled and .securityProfile.workloadIdentity.enabled
   and (.apiServerAccessProfile.enableVnetIntegration != true)
   and (.addonProfiles.azureKeyvaultSecretsProvider.enabled != true)' >/dev/null
-[[ -z $(k get csidriver secrets-store.csi.k8s.io --ignore-not-found -o name) ]]
+existing_driver=$(k get csidriver secrets-store.csi.k8s.io --ignore-not-found -o name)
+[[ -z $existing_driver ]] || fail 'The shared CSIDriver already exists; expected the add-on to be off.'
 
 BINDING_URL="https://management.azure.com${AKS_ID}/identityBindings/kv-mount-binding?api-version=2026-09-01"
 arm -m put -u "$BINDING_URL" --body "$(jq -cn --arg id "$MI_ID" '{properties:{managedIdentity:{resourceId:$id}}}')" -o none

@@ -12,7 +12,7 @@ This lab tests the coexistence configuration discussed at https://github.com/Azu
 - Follow the **Public AKS Cluster With Unbounded-Net And Cross-Region VNet-Peered Flex Node** lab for the no-CNI cluster, Flex pool, VNet peering, Unbounded sites and Ubuntu worker bootstrap: https://github.com/Azure/AKSFlexNode/blob/main/docs/labs/aks-public-cluster-unbounded-net-vnet-peering.md. The live test used the same peered topology in one region, East US 2.
 - Use fresh, dedicated resource groups. You need the upstream lab permissions, permission to create an AKS identity binding and its federated credential, permission to create and grant Key Vault roles, and Kubernetes cluster-admin access. Identity-binding prerequisites: https://learn.microsoft.com/en-us/azure/aks/identity-bindings.
 - Use an authenticated Azure CLI session and verify the target subscription before creating resources. Run the commands below from `labs/secrets-store-csi-driver` in Bash with `kubectl`, `jq`, `envsubst`, and `openssl`. Use a kubectl version compatible with the target AKS version.
-- The Flex provider needs cluster DNS, access to the AKS API server token proxy, and HTTPS access to Key Vault. This lab uses a public API endpoint without API server VNet integration, as required by identity binding.
+- The Flex provider needs cluster DNS, access to the AKS API server token proxy, and HTTPS access to Key Vault. This lab uses a public API endpoint. AKS identity binding requires that API server VNet integration be off; it does not require a public endpoint.
 
 ## What changes from the upstream Flex lab?
 
@@ -280,9 +280,38 @@ If the script stops at the shared audience gate, inspect `csidriver-before.json`
 
 ## Clean up
 
-For the scripted setup, use the printed names: set both `AKS_RG` and `VM_RG` to `rg-aksflex-kv-$LAB_SUFFIX`, set `CLUSTER_NAME` and `VAULT_NAME` from the script output, and use `AKS_REGION=${LOCATION:-eastus2}`. Set `LAB_DIR` to the printed local directory and, if credentials were fetched, export `KUBECONFIG="$LAB_DIR/kubeconfig"`. For the manual setup, keep the values from the upstream lab. Verify the active subscription and that the groups belong to your run before deleting them. If setup failed before creating the cluster or probes, omit the corresponding cluster or Kubernetes queries and use the node resource group name printed by the script.
+### Scripted setup
 
-Delete the probe pods while the node plugins still run, then delete the test resource groups. Capture the AKS node resource group name before deleting the cluster:
+If the script rejected an existing resource group, it created no Azure resources. **Do not delete that group.** For a run that created resources, use the same `SUBSCRIPTION_ID` and `LAB_SUFFIX`, and set `LAB_DIR` to the printed local directory. The group tags below must match the run before deletion. If the script never fetched credentials, the kubeconfig is empty and the pod deletion is skipped.
+
+```bash
+(
+  set -euo pipefail
+  : "${SUBSCRIPTION_ID:?Set the lab subscription}"
+  : "${LAB_SUFFIX:?Set the suffix from this run}"
+  : "${LAB_DIR:?Set the printed lab directory}"
+  AKS_RG="rg-aksflex-kv-$LAB_SUFFIX"
+  CLUSTER_NAME="aksflex-kv-$LAB_SUFFIX"
+  az group show --subscription "$SUBSCRIPTION_ID" -n "$AKS_RG" -o json | \
+    jq -e --arg run "$LAB_SUFFIX" '.tags.lab == "aksflex-keyvault" and .tags.run == $run' >/dev/null || {
+      echo 'Lab ownership check failed; nothing deleted.' >&2
+      exit 1
+    }
+  if [[ -s "$LAB_DIR/kubeconfig" ]]; then
+    kubectl --kubeconfig "$LAB_DIR/kubeconfig" --context "$CLUSTER_NAME" \
+      -n ib-probe delete pod mount-probe-system mount-probe --ignore-not-found --timeout=60s
+  fi
+  az group delete --subscription "$SUBSCRIPTION_ID" -n "$AKS_RG" --yes --no-wait
+)
+az group exists --subscription "$SUBSCRIPTION_ID" -n "rg-aksflex-kv-$LAB_SUFFIX"
+az group exists --subscription "$SUBSCRIPTION_ID" -n "rg-aksflex-kv-$LAB_SUFFIX-nodes"
+```
+
+Use the printed vault name and `AKS_REGION=${LOCATION:-eastus2}` for the vault cleanup below.
+
+### Manual setup
+
+Keep the values from the upstream lab. Verify the active subscription and that the groups belong to your run. Delete the probe pods while the node plugins still run, then delete the test resource groups. Capture the AKS node resource group name before deleting the cluster:
 
 ```bash
 NODE_RG=$(az aks show -g "$AKS_RG" -n "$CLUSTER_NAME" --query nodeResourceGroup -o tsv)
