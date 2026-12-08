@@ -188,6 +188,53 @@ jq -S '{uid:.metadata.uid,spec}' "$LAB_DIR/csidriver-before.json" | \
 
 Expect `mounted=true` and a successful nonempty-file check on both nodes, with the shared driver UID and spec unchanged. The workload service account has `use-managed-identity` permission on the UAMI client ID in `cid.wi.aks.azure.com`. The `SecretProviderClass` uses `useAzureTokenProxy: "true"`; neither pod uses a workload identity label or projected token. Do not read the mounted file into your terminal.
 
+## Inspect the deployed cluster
+
+Run these checks after setup and before cleanup. For the scripted setup, set `LAB_DIR` to the directory printed by `deploy.sh`; the script's kubeconfig setting does not carry over to your shell. Confirm the context is the lab cluster before continuing.
+
+```bash
+export KUBECONFIG="${LAB_DIR:?Set LAB_DIR to the lab directory}/kubeconfig"
+kubectl config current-context
+kubectl get nodes -L kubernetes.azure.com/nodepool-type,kubernetes.azure.com/cluster
+
+kubectl -n kube-system get pods -o json | jq -r '.items[] |
+  select(any(.metadata.ownerReferences[]?; .kind == "DaemonSet" and
+    (.name == "aks-secrets-store-csi-driver" or .name == "aks-secrets-store-provider-azure"))) |
+  [.metadata.name, .spec.nodeName, .status.phase] | @tsv'
+kubectl -n flex-keyvault-poc get pods -o wide
+```
+
+Both nodes should be `Ready`. The managed driver and provider run on the system node; the self-managed pair runs on the `FlexNodes` node, which has no `kubernetes.azure.com/cluster` label.
+
+```bash
+kubectl get csidriver secrets-store.csi.k8s.io -o json | jq '{
+  managedBy: .metadata.labels["kubernetes.azure.com/managedby"],
+  audiences: [.spec.tokenRequests[]?.audience]}'
+kubectl get csinodes -o json | jq -r '.items[] |
+  [.metadata.name, any(.spec.drivers[]?; .name == "secrets-store.csi.k8s.io")] | @tsv'
+
+kubectl -n ib-probe get secretproviderclass mount-probe -o json | jq '{
+  provider: .spec.provider, useAzureTokenProxy: .spec.parameters.useAzureTokenProxy}'
+kubectl -n ib-probe get pods -o wide
+kubectl -n ib-probe get secretproviderclasspodstatuses -o json | jq -r '.items[] |
+  [.status.podName, .status.secretProviderClassName, .status.mounted] | @tsv'
+```
+
+| Check | Expected |
+| --- | --- |
+| Shared `CSIDriver` | `managedBy: aks`; audiences include `api://AKSIdentityBinding` and `api://AzureADTokenExchange`. |
+| CSI registration | `true` for both nodes. |
+| `SecretProviderClass` | `provider: azure`, `useAzureTokenProxy: "true"`. |
+| Probe placement and mount status | `mount-probe-system` on the system node and `mount-probe` on Flex; both report `mounted=true`. |
+
+The probes exit after 20 minutes. While they're running, check that each mount is still nonempty without displaying the secret:
+
+```bash
+for pod in mount-probe-system mount-probe; do
+  kubectl -n ib-probe exec "$pod" -- test -s /mnt/kv/probe && printf '%s: nonempty\n' "$pod"
+done
+```
+
 ## Troubleshooting
 
 If the script stops at the shared audience gate, inspect `csidriver-before.json` in its printed local lab directory. If a mount stalls, check pod state and warning events in `ib-probe`, then check the driver and provider pods for that node. The automated checks report only the mount status and error categories; do not print mounted file contents or enable verbose token logging.
